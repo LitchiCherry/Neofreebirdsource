@@ -1,0 +1,23 @@
+[github]
+repo = "NeoFreeBird/app"
+
+[source]
+name = "Ronny's NeoFreeBird"
+icon_url = "https://github.com/NeoFreeBird.png"
+website = "https://github.com/NeoFreeBird/app"
+
+[app]
+name = "NeoFreeBird"
+bundle_identifier = "com.atebits.Tweetie2"
+developer_name = "NeoFreeBird"
+category = "social"
+
+[versions]
+include_prereleases = false
+asset_pattern = '^NeoFreeBird-sideloaded-Twitter_.*\.ipa$'
+version_source = "filename"
+version_pattern = '_([0-9.]+)\.ipa$'
+max_versions = 1
+
+[output]
+path = "apps.json"
