@@ -1,10 +1,17 @@
 name: Update source
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/update.yml'
+      - 'source.toml'
   schedule:
     - cron: '23 */6 * * *'
 permissions:
   contents: write
+concurrency:
+  group: neofreebird-source
+  cancel-in-progress: false
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -13,9 +20,148 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install altgen==0.2.14
-      - run: altgen -c source.toml
-      - run: |
+      - name: Select and verify highest stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          """Generate the existing SideStore feed from the highest stable NFB release."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import plistlib
+          import re
+          import tempfile
+          import tomllib
+          import urllib.request
+          import zipfile
+
+          TAG = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          ASSET = re.compile(r"^NeoFreeBird-sideloaded-(Twitter|X)_([0-9]+\.[0-9]+\.[0-9]+)_([0-9.]+)\.ipa$")
+
+          def choose_release(releases, pattern):
+              candidates = []
+              for release in releases:
+                  tag = TAG.fullmatch(release["tag_name"])
+                  if release.get("draft") or release.get("prerelease") or not tag:
+                      continue
+                  version = tuple(map(int, tag.groups()))
+                  for asset in release.get("assets", []):
+                      match = ASSET.fullmatch(asset["name"])
+                      if (match and pattern.fullmatch(asset["name"])
+                              and tuple(map(int, match[2].split("."))) == version
+                              and asset.get("state", "uploaded") == "uploaded"):
+                          candidates.append((version, release, asset, match[3]))
+              if not candidates:
+                  raise ValueError("No matching stable NeoFreeBird IPA; previous source retained.")
+              return max(candidates, key=lambda item: (item[0], item[1]["published_at"], item[2]["name"]))
+
+          def get_releases(repo):
+              headers = {"Accept": "application/vnd.github+json", "User-Agent": "NeoFreeBird-Source"}
+              token = os.environ.get("GH_TOKEN")
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              result = []
+              page = 1
+              while True:
+                  url = f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"
+                  with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as response:
+                      batch = json.load(response)
+                  if not isinstance(batch, list):
+                      raise ValueError("Unexpected API result")
+                  result.extend(batch)
+                  if len(batch) < 100:
+                      return result
+                  page += 1
+
+          def read_ipa(asset, expected_bundle, expected_version):
+              url = asset["browser_download_url"]
+              digest = hashlib.sha256()
+              size = 0
+              with tempfile.TemporaryFile() as file:
+                  req = urllib.request.Request(url, headers={"User-Agent": "NeoFreeBird-Source"})
+                  with urllib.request.urlopen(req, timeout=90) as response:
+                      while chunk := response.read(1024 * 1024):
+                          file.write(chunk)
+                          digest.update(chunk)
+                          size += len(chunk)
+                  if size != asset["size"]:
+                      raise ValueError("IPA byte size mismatch")
+                  expected = asset.get("digest")
+                  if expected and expected != "sha256:" + digest.hexdigest():
+                      raise ValueError("IPA SHA-256 mismatch")
+                  file.seek(0)
+                  with zipfile.ZipFile(file) as ipa:
+                      matches = [n for n in ipa.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n)]
+                      if len(matches) != 1:
+                          raise ValueError("Expected exactly one main app Info.plist")
+                      info = plistlib.loads(ipa.read(matches[0]))
+                  if info["CFBundleIdentifier"] != expected_bundle:
+                      raise ValueError("IPA bundle ID mismatch")
+                  if info["CFBundleShortVersionString"] != expected_version:
+                      raise ValueError("IPA version mismatch with filename")
+              version = {"version": str(info["CFBundleShortVersionString"]),
+                         "buildVersion": str(info["CFBundleVersion"]), "sha256": digest.hexdigest()}
+              if info.get("MinimumOSVersion"):
+                  version["minOSVersion"] = str(info["MinimumOSVersion"])
+              return version
+
+          def main():
+              with open("source.toml", "rb") as file:
+                  config = tomllib.load(file)
+              repo = config["github"]["repo"]
+              if repo != "NeoFreeBird/app":
+                  raise ValueError("Unexpected upstream repository")
+              source = config["source"]
+              app = config["app"]
+              path = Path(config["output"]["path"])
+              pattern = re.compile(config["versions"]["asset_pattern"])
+              tag, release, asset, expected_version = choose_release(get_releases(repo), pattern)
+              url = asset["browser_download_url"]
+              if not url.startswith(f"https://github.com/{repo}/releases/download/{release['tag_name']}/"):
+                  raise ValueError("Unexpected IPA download URL")
+              old = {}
+              if path.exists():
+                  old = json.loads(path.read_text(encoding="utf-8"))
+              old_version = next((v for a in old.get("apps", []) if a["bundleIdentifier"] == app["bundle_identifier"]
+                                  for v in a.get("versions", []) if v["downloadURL"] == url), None)
+              if (old_version and old_version.get("buildVersion") and old_version.get("sha256")
+                      and old_version["version"] == expected_version
+                      and old_version["size"] == asset["size"]
+                      and asset.get("digest") == "sha256:" + old_version["sha256"]):
+                  metadata = {k: old_version[k] for k in ("version", "buildVersion", "sha256", "minOSVersion") if k in old_version}
+              else:
+                  metadata = read_ipa(asset, app["bundle_identifier"], expected_version)
+              notes = release.get("body") or f"NeoFreeBird {release['tag_name']}"
+              version = {**metadata, "date": release["published_at"], "localizedDescription": notes,
+                         "downloadURL": url, "size": asset["size"]}
+              icon = source["icon_url"]
+              output = {
+                  "name": source["name"], "subtitle": "", "description": "", "iconURL": icon,
+                  "website": source["website"], "apps": [{
+                      "name": app["name"], "bundleIdentifier": app["bundle_identifier"],
+                      "developerName": app["developer_name"], "subtitle": "",
+                      "localizedDescription": "", "iconURL": app.get("icon_url", icon),
+                      "category": app["category"], "versions": [version]
+                  }],
+                  "news": [{
+                      "appID": app["bundle_identifier"], "title": f"NeoFreeBird {release['tag_name']}",
+                      "identifier": f"NeoFreeBird-release-{release['tag_name']}",
+                      "caption": f"NeoFreeBird {release['tag_name']} (X {metadata['version']})",
+                      "date": release["published_at"], "notify": True, "url": release["html_url"]
+                  }]
+              }
+              temp = path.with_suffix(".tmp")
+              temp.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              temp.replace(path)
+              print(f"Selected {release['tag_name']}: X {metadata['version']} ({metadata['buildVersion']})")
+
+          if __name__ == "__main__":
+              main()
+          PY
+      - name: Commit source only if changed
+        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add apps.json
